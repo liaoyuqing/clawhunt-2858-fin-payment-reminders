@@ -1,0 +1,15 @@
+from app.models import (  # noqa: F401
+    Contract,
+    EmployeeSeat,
+    Enterprise,
+    FacilitySite,
+    FinanceItem,
+    InstallmentItem,
+    MemberPaymentNotice,
+    OrgUser,
+    OutboxNotification,
+    PaymentReminderRule,
+    ReminderLog,
+    UserRoleBinding,
+    WecomMessageLog,
+)

@@ -1,0 +1,51 @@
+# clawhunt-2858-fin-payment-reminders
+
+应收（分期）到期/逾期提醒与企业微信应用消息投递，对应需求 S4-FIN-005。
+
+## 能力
+
+- 六个提醒节点：`due_D7` / `due_D3` / `due_D0` / `overdue_D1` / `overdue_D7` / `overdue_D15`。
+- `payment_reminder_rules` 配置表：按站点（site）覆写收件人/节点参数，未覆写回落全局默认行。
+- 收件人：到期前 7/3/当天 → 招商顾问 + 会员经理；逾期第 1/7 天 → 招商顾问 + 会员经理 + 财务；
+  逾期第 15 天 → 再抄送运营主管（CC）。合同上的对接人字段优先，缺失时按站点角色绑定兜底。
+- `reminder_logs` 以 `(item_id, rule_code)` 唯一索引去重：同一节点重复运行不会重复发送（跨进程并发也成立）。
+- 会员付款通知不自动发送：先生成 `pending_confirm` 记录，会员经理在工作台确认后才发送一条并留痕。
+- 已结清（未收金额 ≤ 0）/ 减免 / 取消 的分期与费用项不再提醒。
+- 金额一律“分 → 元”两位小数（`Decimal`，`1.00 元` 而不是 `1.0 元`）。
+
+## 目录
+
+```
+app/core/         配置、时钟、日志
+app/db/           Base / 会话 / 模型注册
+app/models/       分期、提醒规则、台账、待发通知
+app/services/reminder/  money / nodes / rules / recipients / templates / outbox
+app/services/notify/    企业微信客户端（未就绪时为 Stub）
+app/jobs/payment_reminders.py  每日任务入口
+app/api/crm/payment_notices.py 会员经理确认接口
+migrations/       Alembic（0001_payment_reminder）
+tests/            AC1~AC4 四个模块
+```
+
+## 运行
+
+```bash
+pip install -r requirements.txt
+
+export DATABASE_URL='postgresql+psycopg://<db_user>:<db_password>@<db_host>:5432/<db_name>'
+export PAYMENT_REMINDER_SCHEMA='payrem'          # 业务表所在 schema（默认 payrem_test）
+
+alembic -c alembic.ini upgrade head               # 建 schema 与表
+python -m app.jobs.payment_reminders --org-id <uuid> [--today 2026-12-09] [--site-id <uuid>]
+
+python -m pytest -q                               # 需要真实 PostgreSQL 16；未设置 DATABASE_URL 时跳过
+```
+
+企业微信：`WECOM_CORP_ID` / `WECOM_AGENT_ID` / `WECOM_SECRET` 未配置时自动使用 Stub（不外发、只记账），配置后走真实接口。
+
+## 已知限制
+
+- 去重闸门是 `reminder_logs` 唯一索引。运维若手工删除台账行，下一轮会重发；删除台账时应同步清理 `outbox_notifications` 对应行（`tests/test_idempotent_send.py::test_rerun_after_log_deletion_resends` 覆盖了这一行为）。
+- 一个节点一条应用消息、多收件人一次下发；CC（运营主管）单独一条，因此每节点台账 1 条、企业微信调用 1~2 次。
+- 会员付款通知有效期默认 7 天（`OUTBOX_EXPIRE_DAYS`），过期后状态置 `expired`，需重新生成。
+

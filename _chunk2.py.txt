@@ -1,0 +1,89 @@
+@pytest.fixture()
+def committed_fixture(engine, schema, org_id):
+    """会话 + 已提交的站点/4 名员工；结束时清空本 schema 的业务数据。"""
+    ids = _seed_committed(engine, schema, org_id)
+    connection = engine.connect()
+    connection.exec_driver_sql(f'SET search_path TO "{schema}", public')
+    base = Session(bind=connection)
+    try:
+        yield base, org_id, ids
+    finally:
+        base.rollback()
+        base.close()
+        connection.rollback()
+        with engine.begin() as conn2:
+            clean_tables(conn2, schema)
+
+
+class _CountingClient:
+    """子进程内的应用消息桩：只统计调用次数，不落库。"""
+
+    transport = "stub"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def send_text_card(self, to_userids, title, content, url):
+        self.calls += 1
+        return SendResult(ok=True, transport="stub", msgid=str(uuid.uuid4()),
+                          payload={"to": list(to_userids), "url": url})
+
+
+def _mp_worker(db_url, schema, org_id, today_iso, q) -> None:
+    """独立进程：自建连接与客户端，模拟"两台调度机器同时跑同一节点"。"""
+    from sqlalchemy import create_engine
+
+    engine = create_engine(db_url, future=True)
+    try:
+        with Session(bind=engine) as session:
+            session.execute(text(f'SET search_path TO "{schema}", public'))
+            session.commit()
+            q.put(("ready", 0))
+            q.get(timeout=120)
+            client = _CountingClient()
+            result = run(session, org_id=org_id, today=date.fromisoformat(today_iso), client=client)
+            q.put(("sent", result.sent, client.calls))
+    except Exception as exc:  # noqa: BLE001 - 子进程异常要回传给父进程断言
+        q.put(("error", repr(exc), 0))
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_runs_send_once(engine, schema, committed_fixture):
+    """跨进程同时跑同一到期节点：reminder_logs 唯一索引保证只发一次。"""
+    import os
+
+    base, org_id, ids = committed_fixture
+    _seed_contract(base, org_id, ids)
+    base.commit()
+
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_mp_worker,
+                    args=(os.environ["DATABASE_URL"], schema, org_id, TODAY.isoformat(), q))
+        for _ in range(3)
+    ]
+    for p in procs:
+        p.start()
+    for _ in procs:
+        assert q.get(timeout=120)[0] == "ready"
+    for _ in procs:
+        q.put("go")
+    results = [q.get(timeout=120) for _ in procs]
+    for p in procs:
+        p.join(timeout=120)
+    errors = [r for r in results if r[0] == "error"]
+    assert not errors, errors
+    sent = sorted(r[1] for r in results)
+    calls = [r[3] if len(r) > 3 else r[2] for r in results]
+    with engine.connect() as connection:
+        connection.exec_driver_sql(f'SET search_path TO "{schema}", public')
+        logs = connection.execute(text("SELECT count(*) FROM reminder_logs")).scalar()
+        outbox = connection.execute(text("SELECT count(*) FROM outbox_notifications")).scalar()
+        connection.rollback()
+    print(f"[concurrent] sent_per_process={sent} logs={logs} outbox={outbox}")
+    assert sum(sent) == 1
+    assert logs == 1
+    assert outbox == 1
+

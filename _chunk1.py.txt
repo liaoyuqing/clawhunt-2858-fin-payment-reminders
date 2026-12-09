@@ -1,0 +1,72 @@
+"""AC2：同一节点重复运行任务不重复发送（唯一索引兜底，含跨进程并发）。"""
+import multiprocessing
+import uuid
+from datetime import date, timedelta
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.jobs.payment_reminders import run
+from app.models import (
+    Contract, Enterprise, FacilitySite, FinanceItem, InstallmentItem, MemberPaymentNotice,
+    OrgUser, OutboxNotification, ReminderLog, UserRoleBinding,
+)
+from app.services.notify.base import SendResult
+from tests.conftest import TODAY, clean_tables, make_installment
+
+
+def _seed_committed(engine, schema, org_id):
+    """并发用例必须真正提交：别的连接/进程才看得见这批数据。返回 id 字典。"""
+    ids = {k: uuid.uuid4() for k in ("site", "advisor", "manager", "finance", "ops")}
+    connection = engine.connect()
+    tx = connection.begin()
+    try:
+        connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", public')
+        session = Session(bind=connection)
+        session.add(FacilitySite(id=ids["site"], org_id=org_id, code="BJ01", name="并发站点（虚构）"))
+        for key, role in (("advisor", "leasing_advisor"), ("manager", "member_manager"),
+                          ("finance", "finance"), ("ops", "ops_supervisor")):
+            session.add(OrgUser(id=ids[key], org_id=org_id, account=f"c-{key}",
+                                display_name=f"并发{key}（虚构）", wecom_userid=f"wx-c-{key}"))
+            session.flush()
+            session.add(UserRoleBinding(org_id=org_id, user_id=ids[key], role_code=role,
+                                        site_id=ids["site"]))
+        session.commit()
+    finally:
+        if tx.is_active:
+            tx.commit()
+        connection.close()
+    return ids
+
+
+def _seed_contract(base, org_id, ids, *, period_no=1, amount_fen=5000, days_from_today=7):
+    ent = Enterprise(org_id=org_id, site_id=ids["site"], member_no=f"M-C{period_no}",
+                     name="并发企业（虚构）", site_code="BJ01")
+    base.add(ent)
+    base.flush()
+    contract = Contract(
+        org_id=org_id, site_id=ids["site"], enterprise_id=ent.id, contract_no=f"C-C{period_no}",
+        leasing_advisor_user_id=ids["advisor"],
+        member_manager_user_id=ids["manager"],
+        finance_user_id=ids["finance"],
+        ops_supervisor_user_id=ids["ops"],
+    )
+    base.add(contract)
+    base.flush()
+    item, inst = make_installment(base, org_id, _Site(ids["site"]), _Contract(contract.id),
+                                  period_no=period_no, amount_fen=amount_fen,
+                                  due_date=TODAY + timedelta(days=days_from_today))
+    return item, inst
+
+
+class _Site:
+    def __init__(self, sid):
+        self.id = sid
+
+
+class _Contract:
+    def __init__(self, cid):
+        self.id = cid
+
