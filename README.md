@@ -43,6 +43,17 @@ python -m pytest -q                               # 需要真实 PostgreSQL 16�
 
 企业微信：`WECOM_CORP_ID` / `WECOM_AGENT_ID` / `WECOM_SECRET` 未配置时自动使用 Stub（不外发、只记账），配置后走真实接口。
 
+## 环境变量
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `DATABASE_URL` | 是 | PostgreSQL 16 连接串；测试与运行都从这里读，不落盘。 |
+| `PAYMENT_REMINDER_SCHEMA` | 否 | 业务表所在 schema，默认 `payrem_test`。同一库上并发跑多份测试时各用不同值即可互不干扰。 |
+| `ORG_ID` | 视部署 | 单租户部署时填集团 UUID，迁移会把 6 条全局默认规则落到该集团下。**多租户库请留空**：`payment_reminder_rules.org_id` 是 NOT NULL，留空时迁移跳过全局种子，由各租户自行调 `seed_default_rules` 建规则。 |
+| `WECOM_CORP_ID` / `WECOM_AGENT_ID` / `WECOM_SECRET` | 否 | 企业微信应用消息凭据；不填则走桩。 |
+
+注意：若在本机复跑时库里有同名的残留 schema（例如上次运行中断），先执行 `DROP SCHEMA <schema> CASCADE` 再用，否则迁移会报 relation already exists；测试结束后 `[leak-check]` 会打印残留表清单，正常应为空。
+
 ## 已知限制
 
 - 去重闸门是 `reminder_logs` 唯一索引。运维若手工删除台账行，下一轮会重发；删除台账时应同步清理 `outbox_notifications` 对应行（`tests/test_idempotent_send.py::test_rerun_after_log_deletion_resends` 覆盖了这一行为）。

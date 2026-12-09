@@ -6,3 +6,8 @@ venv/
 *.out
 .env
 .env.*
+
+# local scratch
+_chunk*
+_dbg.*
+*.out
