@@ -60,3 +60,12 @@ python -m pytest -q                               # 需要真实 PostgreSQL 16�
 - 一个节点一条应用消息、多收件人一次下发；CC（运营主管）单独一条，因此每节点台账 1 条、企业微信调用 1~2 次。
 - 会员付款通知有效期默认 7 天（`OUTBOX_EXPIRE_DAYS`），过期后状态置 `expired`，需重新生成。
 
+
+
+## 离线自检（不需要数据库）
+
+```
+python test_selfcheck.py
+```
+
+逐条打印 PASS/FAIL，覆盖 13 个提醒节点命中判定 + 8 组金额格式 + 1..1999 分无浮点漂移，共 22 项；不读 `DATABASE_URL`、不连 PostgreSQL、不发网络。

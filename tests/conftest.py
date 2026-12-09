@@ -60,6 +60,18 @@ def schema() -> str:
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _db_gate(request):
+    """纯函数用例（tests/offline/，不连库）不触发数据库夹具；其余用例要求 DATABASE_URL。
+
+    pytest 对 session 级 autouse 夹具的解析先于用例自身的跳过判断，
+    所以这里显式按用例路径放行，避免"没有 DATABASE_URL 就跑不了纯函数用例"。
+    """
+    if "/tests/offline/" in request.node.nodeid.replace("\\", "/"):
+        return None
+    return _database_url()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def engine(schema):
     from app.db import models_loader  # noqa: F401
     from app.db.base import Base
