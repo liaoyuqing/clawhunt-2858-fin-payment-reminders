@@ -6,7 +6,7 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -143,6 +143,21 @@ def confirm_and_send(session: Session, client, notice_id, *, operator, site_ids,
         row.status = STATUS_EXPIRED
         session.flush()
         raise OutboxError("NOTICE_EXPIRED", "notice expired, regenerate required", 410)
+    # 并发保护：状态检查全部通过后，用带条件的原子 UPDATE 抢占该 outbox 行
+    # （pending_confirm -> sent）。只有影响行数 = 1 的一方继续发送；另一方条件不再成立，
+    # 抛 409，因此在任何并发下同一条通知最多发出一封。
+    claimed = session.execute(
+        update(OutboxNotification)
+        .where(
+            OutboxNotification.id == notice.outbox_id,
+            OutboxNotification.status == STATUS_PENDING,
+        )
+        .values(status=STATUS_SENT, sent_at=now, confirmed_by=operator, confirmed_at=now)
+        .returning(OutboxNotification.id)
+    ).first()
+    if claimed is None:
+        raise OutboxError("ALREADY_SENT", "notice already sent by another request", 409)
+    session.expire(row)
 
     from app.models.payment import Contract, Enterprise, FinanceItem, InstallmentItem
 
